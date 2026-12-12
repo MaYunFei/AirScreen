@@ -1,0 +1,12 @@
+--- a/lib/http_handlers.h
++++ b/lib/http_handlers.h
+@@ -761,6 +761,9 @@
+                 kind, relay ? "sender-playlist" : web ? "direct" : "unsupported", master, reverse);
+     }
+     if (!relay && !web) goto play_error;
++    char sender_host[64] = {0};
++    utils_ipaddress_to_string(conn->remotelen, conn->remote, conn->zone_id, sender_host, sizeof(sender_host));
++    airscreen_video_peer(sender_host);
+ 
+     plist_t uuid_node = plist_dict_get_item(req_root_node, "uuid");
+     if (PLIST_IS_STRING(uuid_node)) plist_get_string_val(uuid_node, &playback_uuid);

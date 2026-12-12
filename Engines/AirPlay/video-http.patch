@@ -1,0 +1,282 @@
+--- a/lib/raop.c
++++ b/lib/raop.c
+@@ -117,6 +117,7 @@
+     connection_type_t connection_type; 
+ 
+     char *client_session_id;
++    char video_nonce[37];
+     bool authenticated;
+     bool have_active_remote;
+ };
+@@ -124,6 +125,7 @@
+ 
+ #include "raop_handlers.h"
+ #include "http_handlers.h"
++#include "video_access.h"
+ 
+ static void *
+ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remote, int remotelen, unsigned int zone_id) {
+@@ -218,6 +220,22 @@
+ 
+     if (!method  || !url || !protocol) {
+         return;
++    }
++
++    if (getenv("AIRSCREEN_TRACE")) {
++        const char *paths[] = {"/info", "/server-info", "/play", "/playback-info", "/reverse",
++                               "/auth-setup", "/pair-pin-start", "/pair-setup-pin", "/pair-setup",
++                               "/pair-verify", "/fp-setup", "/fp-setup2", "/stop", "/scrub",
++                               "/rate", "/action", "/getProperty", "/setProperty", "/feedback"};
++        const char *methods[] = {"GET", "POST", "PUT", "OPTIONS", "SETUP", "RECORD", "TEARDOWN", "FLUSH",
++                                 "GET_PARAMETER", "SET_PARAMETER"};
++        const char *path_kind = "other", *method_kind = "other";
++        size_t path_len = strcspn(url, "?");
++        for (size_t i = 0; i < sizeof(paths)/sizeof(*paths); ++i)
++            if (strlen(paths[i]) == path_len && !strncmp(url, paths[i], path_len)) path_kind = paths[i];
++        for (size_t i = 0; i < sizeof(methods)/sizeof(*methods); ++i)
++            if (!strcmp(method, methods[i])) method_kind = methods[i];
++        fprintf(stderr, "AirPlay %s %s %s\n", !strcmp(protocol, "RTSP/1.0") ? "RTSP" : "HTTP", method_kind, path_kind);
+     }
+ 
+ #define MAX_HDR_FIELDS 20
+@@ -396,7 +414,10 @@
+     }
+     
+     if (client_session_id) {
+-        assert(!strcmp(client_session_id, conn->client_session_id));
++        if (!conn->client_session_id || strcmp(client_session_id, conn->client_session_id)) {
++            http_response_init(*response, protocol, 400, "Invalid session");
++            goto finish;
++        }
+     }
+ 
+     logger_log(raop->logger, LOGGER_DEBUG, "Handling request %s with URL %s", method, url);
+@@ -441,6 +462,7 @@
+             http_response_init(*response, protocol, 501, "Not Implemented");
+         }
+     } else if (!hls_request && !strcmp(protocol, "HTTP/1.1")) {
++        if (strcmp(url, "/server-info") && !airscreen_video_access(conn, request, *response)) goto finish;
+         if (!strcmp(method, "POST")) {
+             if (!strcmp(url, "/reverse")) {
+                 handler = &http_handler_reverse;
+@@ -465,6 +487,8 @@
+                 handler = &http_handler_server_info;
+             } else if (!strcmp(url, "/playback-info")) {
+                 handler = &http_handler_playback_info;
++            } else if (!strcmp(url, "/scrub")) {
++                handler = &airscreen_get_scrub;
+             }
+         } else if (!strcmp(method, "PUT")) {
+             if (!strncmp (url, "/setProperty?", strlen("/setProperty?"))) {
+@@ -492,6 +516,10 @@
+     http_response_finish(*response, response_data, response_datalen);
+     int len = 0;
+     const char *data = http_response_get_data(*response, &len);
++    if (getenv("AIRSCREEN_TRACE") && !strcmp(url, "/play")) {
++        int status = 0;
++        if (sscanf(data, "%*s %d", &status) == 1) fprintf(stderr, "AirPlay play response=%d\n", status);
++    }
+     if (response_data && response_datalen > 0) {
+         len -= response_datalen;
+     } else {
+@@ -877,7 +905,7 @@
+ 
+ void raop_handle_eos(raop_t *raop) {
+     int id = raop->current_video;
+-    assert (id >= 0);
++    if (id < 0) return;
+     raop_destroy_airplay_video(raop, id);
+     raop->current_video = -1;
+     /* reset video without deleting raop->airplay_video */
+--- a/lib/http_handlers.h
++++ b/lib/http_handlers.h
+@@ -18,6 +18,7 @@
+ 
+ #include "airplay_video.h"
+ #include "fcup_request.h"
++#include "video_request.h"
+ 
+ static void
+ *hls_get_current_video(raop_t *raop) {
+@@ -64,7 +65,7 @@
+      * 6. (unknown)
+      * 9. audio supported.
+      */
+-    plist_t features_node = plist_new_uint(0x27F); 
++    plist_t features_node = plist_new_uint(0x27F & ~(1U << 2));
+     plist_dict_set_item(r_node, "features", features_node);
+ 
+     plist_t mac_address_node = plist_new_string(hw_addr);
+@@ -179,7 +180,7 @@
+     */
+ 
+     airplay_video_t *airplay_video = (airplay_video_t *) hls_get_current_video(raop);
+-    assert(airplay_video);
++    if (!airplay_video) goto post_error;
+     if (!strcmp(property, "selectedMediaArray")) {
+         /* verify that this request contains a binary plist*/
+         char *header_str = NULL;
+@@ -468,7 +469,7 @@
+ 
+     raop_t *raop = conn->raop;
+     airplay_video_t *airplay_video = (airplay_video_t *) hls_get_current_video(raop);
+-    assert(airplay_video);
++    if (!airplay_video) { http_response_init(response, "HTTP/1.1", 409, "No current video"); return; }
+     bool data_is_plist = false;
+     plist_t req_root_node = NULL;
+     uint64_t uint_val = 0;
+@@ -730,46 +731,49 @@
+                       char **response_data, int *response_datalen) {
+     raop_t *raop = conn->raop;
+     char* playback_location = NULL;
+-    char* client_proc_name = NULL;
+     plist_t req_root_node = NULL;
+     float start_position_seconds = 0.0f;
+-    bool data_is_binary_plist = false;
+-    char supported_hls_proc_names[] = "YouTube;";
+     airplay_video_t *airplay_video = NULL;
+-    
+-    logger_log(raop->logger, LOGGER_DEBUG, "http_handler_play");
++    char *playback_uuid = NULL;
++    const char *apple_session_id = http_request_get_header(request, "X-Apple-Session-ID");
++    uuid_t parsed;
++    if (!apple_session_id || uuid_parse(apple_session_id, parsed)) goto play_error;
+ 
+-    const char* apple_session_id = http_request_get_header(request, "X-Apple-Session-ID");
+-    if (!apple_session_id) {
+-        logger_log(raop->logger, LOGGER_ERR, "Play request had no X-Apple-Session-ID");
+-        goto play_error;
++    int size = 0;
++    const char *body = http_request_get_data(request, &size);
++    if (getenv("AIRSCREEN_TRACE"))
++        fprintf(stderr, "AirPlay video body=%s\n", size >= 8 && !memcmp(body, "bplist00", 8) ? "binary-plist" : "parameters");
++    if (size <= 0 || !(req_root_node = airscreen_play_parameters(body, (size_t)size))) goto play_error;
++    plist_t location_node = plist_dict_get_item(req_root_node, "Content-Location");
++    if (!PLIST_IS_STRING(location_node)) goto play_error;
++    plist_get_string_val(location_node, &playback_location);
++    if (!playback_location) goto play_error;
++    plist_t client = plist_dict_get_item(req_root_node, "clientProcName");
++    bool web = airscreen_web_url(playback_location);
++    bool master = strstr(playback_location, "/master.m3u8") != NULL;
++    bool youtube = PLIST_IS_STRING(client) && !strcmp(plist_get_string_ptr(client, NULL), "YouTube");
++    bool reverse = httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_PTTH) > 0;
++    bool relay = master && reverse && ((!strncasecmp(playback_location, "mlhls://", 8)) || (web && youtube));
++    if (getenv("AIRSCREEN_TRACE")) {
++        const char *kind = web ? "http(s)" : !strncasecmp(playback_location, "mlhls:", 6) ? "mlhls" :
++                           !strncasecmp(playback_location, "file:", 5) ? "file" : "other";
++        fprintf(stderr, "AirPlay video location=%s route=%s master=%d reverse=%d\n",
++                kind, relay ? "sender-playlist" : web ? "direct" : "unsupported", master, reverse);
+     }
+-
+-    int request_datalen = -1;    
+-    const char *request_data = http_request_get_data(request, &request_datalen);
+-
+-    if (request_datalen > 0) {
+-        char *header_str = NULL;
+-        http_request_get_header_string(request, &header_str);
+-        logger_log(raop->logger, LOGGER_DEBUG, "request header:\n%s", header_str);
+-        data_is_binary_plist = (strstr(header_str, "x-apple-binary-plist") != NULL);
+-        free (header_str);
+-    }
+-
+-    if (!data_is_binary_plist) {
+-         logger_log(raop->logger, LOGGER_ERR, "Play request Content is not binary_plist (unsupported)");
+-         goto play_error;
+-    }
+-
+-    plist_from_bin(request_data, request_datalen, &req_root_node);
++    if (!relay && !web) goto play_error;
+ 
+-    plist_t req_uuid_node = plist_dict_get_item(req_root_node, "uuid");
+-    if (!req_uuid_node) {
+-       goto play_error;
++    plist_t uuid_node = plist_dict_get_item(req_root_node, "uuid");
++    if (PLIST_IS_STRING(uuid_node)) plist_get_string_val(uuid_node, &playback_uuid);
++    if (!playback_uuid || uuid_parse(playback_uuid, parsed)) {
++        plist_mem_free(playback_uuid);
++        playback_uuid = NULL;
++        if (relay) goto play_error;
++        char generated[37];
++        uuid_generate_random(parsed);
++        uuid_unparse_lower(parsed, generated);
++        playback_uuid = strdup(generated);
++        if (!playback_uuid) goto play_error;
+     }
+-    char* playback_uuid = NULL;
+-    plist_get_string_val(req_uuid_node, &playback_uuid);
+-
+ #if 0
+     for (int i = 0; i < MAX_AIRPLAY_VIDEO; i++) {
+         printf("old: airplay_video[%d] %p %s %f\n", i, raop->airplay_video[i],
+@@ -781,7 +785,7 @@
+ #endif
+ 
+     int id = -1;
+-    id = get_playlist_by_uuid(raop, playback_uuid);
++    if (relay) id = get_playlist_by_uuid(raop, playback_uuid);
+ 
+     /* check if playlist is already downloaded and stored (may have been interrupted by advertisements ) */
+     if (id >= 0) {
+@@ -836,7 +840,8 @@
+     assert(airplay_video);
+     set_apple_session_id(airplay_video, apple_session_id, strlen(apple_session_id));
+     set_playback_uuid(airplay_video, playback_uuid, strlen(playback_uuid));
+-    plist_mem_free (playback_uuid);
++    plist_mem_free(playback_uuid);
++    playback_uuid = NULL;
+     count++;
+ 
+     /* ensure that space will always be available for adding future playlists */
+@@ -858,35 +863,17 @@
+     }
+ #endif
+ 	   
+-    plist_t req_content_location_node = plist_dict_get_item(req_root_node, "Content-Location");
+-    if (!req_content_location_node) {
+-        goto play_error;
+-    } else {
+-        plist_get_string_val(req_content_location_node, &playback_location);
++    plist_t seconds_node = plist_dict_get_item(req_root_node, "Start-Position-Seconds");
++    start_position_seconds = (float)airscreen_position(seconds_node);
++    set_start_position_seconds(airplay_video, start_position_seconds);
++    if (!relay) {
++        double fraction = fmin(1.0, airscreen_position(plist_dict_get_item(req_root_node, "Start-Position")));
++        airscreen_play_direct(playback_location, seconds_node ? start_position_seconds : fraction, !seconds_node);
++        plist_mem_free(playback_location);
++        plist_free(req_root_node);
++        return;
+     }
+ 
+-    plist_t req_client_proc_name_node = plist_dict_get_item(req_root_node, "clientProcName");
+-    if (!req_client_proc_name_node) {
+-        goto play_error;
+-    } else {
+-        plist_get_string_val(req_client_proc_name_node, &client_proc_name);
+-        if (!strstr(supported_hls_proc_names, client_proc_name)){
+-            logger_log(raop->logger, LOGGER_WARNING, "Unsupported HLS streaming format: clientProcName %s not found in supported list: %s",
+-                       client_proc_name, supported_hls_proc_names);
+-        }
+-        plist_mem_free(client_proc_name);
+-    }
+-
+-    plist_t req_start_position_seconds_node = plist_dict_get_item(req_root_node, "Start-Position-Seconds");
+-    if (!req_start_position_seconds_node) {
+-        logger_log(raop->logger, LOGGER_INFO, "No Start-Position-Seconds in Play request");	    
+-    } else {
+-         double start_position = 0.0;
+-         plist_get_real_val(req_start_position_seconds_node, &start_position);
+-         start_position_seconds = (float) start_position;
+-    }
+-    set_start_position_seconds(airplay_video, (float) start_position_seconds);
+-
+     /* we only support HLS if the playback location is terminated by "/master.m3u8" */
+     const char *uri_suffix = strstr(playback_location, "/master.m3u8");
+     if (!uri_suffix) { 
+@@ -925,6 +912,7 @@
+     return;
+ 
+  play_error:;
++    plist_mem_free(playback_uuid);
+     plist_mem_free(playback_location);
+     if (req_root_node) {
+         plist_free(req_root_node);

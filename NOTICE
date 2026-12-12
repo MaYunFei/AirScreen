@@ -1,0 +1,9 @@
+AirScreen
+Copyright 2026 AirScreen contributors
+
+The original application code is licensed under Apache-2.0.
+Engines/AirPlay and its UxPlay-derived patches are distributed under GPL-3.0; third-party code retains its original licenses.
+
+DLNA compatibility work references LeanCast by addozhang:
+https://github.com/addozhang/leancast (Apache-2.0). Thank you for sharing your work.
+See THIRD_PARTY.md and LICENSES for component notices.

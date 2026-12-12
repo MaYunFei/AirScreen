@@ -1,0 +1,4 @@
+module MediaSamples {
+    header "MediaSamples.h"
+    export *
+}
