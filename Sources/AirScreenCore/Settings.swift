@@ -10,10 +10,22 @@ public enum SettingsError: Error, LocalizedError {
     }
 }
 
+public enum PlayerEngine: String, Equatable {
+    case vlc
+    case avFoundation
+    public static func resolve(from defaults: UserDefaults = .standard) -> PlayerEngine {
+        if let env = ProcessInfo.processInfo.environment["AIRSCREEN_PLAYER_ENGINE"] {
+            return env == "avfoundation" ? .avFoundation : .vlc
+        }
+        return defaults.string(forKey: "playerEngine") == PlayerEngine.avFoundation.rawValue ? .avFoundation : .vlc
+    }
+}
+
 public struct ReceiverSettings: Equatable {
     public var name: String
     public var identifier: String
     public var pin: String
+    public var playerEngine: PlayerEngine = .vlc
 
     public static func validName(_ input: String) throws -> String {
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines).precomposedStringWithCanonicalMapping
@@ -39,12 +51,13 @@ public struct ReceiverSettings: Equatable {
             id = UUID().uuidString
             defaults.set(id, forKey: "deviceID")
         }
-        return Self(name: name, identifier: id, pin: (try? validPIN(defaults.string(forKey: "pin") ?? "")) ?? "")
+        return Self(name: name, identifier: id, pin: (try? validPIN(defaults.string(forKey: "pin") ?? "")) ?? "", playerEngine: PlayerEngine.resolve(from: defaults))
     }
 
     public func save(to defaults: UserDefaults = .standard) {
         defaults.set(name, forKey: "name")
         defaults.set(pin, forKey: "pin")
+        defaults.set(playerEngine.rawValue, forKey: "playerEngine")
     }
 
     public var airPlayID: String {

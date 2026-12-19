@@ -13,6 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let debug = NSButton(checkboxWithTitle: L("Debug 日志"), target: nil, action: nil)
     private let exportLogs = NSButton(title: L("导出日志…"), target: nil, action: nil)
     private let language = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let playerEngineMenu = NSPopUpButton(frame: .zero, pullsDown: false)
     private let languageNote = NSTextField(wrappingLabelWithString: L("语言将在重新打开 AirScreen 后生效，当前投屏不会中断。"))
     private let detail = NSTextField(wrappingLabelWithString: "")
     private let layout = SessionLayout()
@@ -36,6 +37,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         dlna.onWindowsChanged = receiver.onWindowsChanged
         receiver.start()
         dlna.start()
+        if let auto = ProcessInfo.processInfo.environment["AIRSCREEN_AUTOPLAY_URL"], let url = URL(string: auto) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.receiver.playDirect(url: url) }
+        }
         if !UserDefaults.standard.bool(forKey: "hasOpened") {
             showSettings()
             UserDefaults.standard.set(true, forKey: "hasOpened")
@@ -161,6 +165,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             debug.state = DebugLog.shared.enabled ? .on : .off
             exportLogs.isEnabled = DebugLog.shared.enabled
             form.addArrangedSubview(NSStackView(views: [debug, exportLogs]))
+            playerEngineMenu.removeAllItems()
+            playerEngineMenu.addItems(withTitles: ["VLCKit", "AVFoundation"])
+            playerEngineMenu.identifier = NSUserInterfaceItemIdentifier("settings.playerEngine")
+            playerEngineMenu.setAccessibilityLabel(L("直流播放引擎"))
+            playerEngineMenu.target = self; playerEngineMenu.action = #selector(changePlayerEngine)
+            form.addArrangedSubview(NSStackView(views: [NSTextField(labelWithString: L("直流播放引擎")), playerEngineMenu]))
+            let engineNote = NSTextField(wrappingLabelWithString: L("仅影响链接直流播放，屏幕镜像不变；切换后对下一次投屏生效。"))
+            engineNote.font = .systemFont(ofSize: 11)
+            engineNote.textColor = .secondaryLabelColor
+            form.addArrangedSubview(engineNote)
+            engineNote.widthAnchor.constraint(equalTo: form.widthAnchor).isActive = true
             let note = NSTextField(wrappingLabelWithString: L("记录播放、网络和下载诊断；导出最近 30 分钟。日志可能包含媒体链接，请仅提供给可信的排查人员。"))
             note.font = .systemFont(ofSize: 11); note.textColor = .secondaryLabelColor
             form.addArrangedSubview(note)
@@ -182,6 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             settingsWindow = window
         }
         language.selectItem(at: AppLanguage.identifiers.firstIndex(of: AppLanguage.selection) ?? 0)
+        playerEngineMenu.selectItem(at: receiver.settings.playerEngine == .vlc ? 0 : 1)
         name.stringValue = receiver.settings.name
         pin.stringValue = receiver.settings.pin
         refreshLogin()
@@ -192,6 +208,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func changeLanguage() {
         guard AppLanguage.identifiers.indices.contains(language.indexOfSelectedItem) else { return }
         AppLanguage.select(AppLanguage.identifiers[language.indexOfSelectedItem])
+    }
+    @objc private func changePlayerEngine() {
+        guard playerEngineMenu.indexOfSelectedItem >= 0 else { return }
+        var updated = receiver.settings
+        updated.playerEngine = playerEngineMenu.indexOfSelectedItem == 0 ? .vlc : .avFoundation
+        updated.save()
+        receiver.configure(updated)
     }
     @objc private func toggleDebug() {
         DebugLog.shared.setEnabled(debug.state == .on)

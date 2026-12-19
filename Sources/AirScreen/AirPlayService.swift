@@ -73,6 +73,22 @@ final class AirPlayService {
         workers[id]?.stop()
     }
     func show(_ id: UUID) { (workers[id]?.playback ?? detachedPlaybacks[id])?.window?.makeKeyAndOrderFront(nil) }
+    // Debug/testing entry point (AIRSCREEN_AUTOPLAY_URL): play a direct HLS/MP4
+    // URL locally without a sender, through the same relay + AVPlayer path.
+    func playDirect(url: URL, title: String = "AirScreen Local Test") {
+        let id = UUID()
+        let playback = Playback(title: title, disconnect: { [weak self] in self?.disconnect(id) }, playerEngine: settings.playerEngine)
+        playback.onError = onError
+        playback.onWindowsChanged = onWindowsChanged
+        playback.onMediaError = { [weak self] message in self?.lastMediaError = message }
+        playback.onPlaybackEnded = { [weak self, weak playback] in
+            guard let self = self, let playback = playback else { return }
+            self.detachedPlaybacks.removeValue(forKey: id)
+            playback.close()
+        }
+        detachedPlaybacks[id] = playback
+        playback.playHLS(url, start: 0, fraction: false, context: MediaHTTPContext()) { _ in }
+    }
 
     private func retire(_ worker: Worker) {
         guard !worker.retiring else { return }
@@ -150,8 +166,11 @@ final class AirPlayService {
                 }
                 url = mediaURL
             }
+            if let existing = worker.playback, existing.playerEngine != settings.playerEngine {
+                existing.close(); worker.playback = nil
+            }
             if worker.playback == nil {
-                let screen = Playback(title: worker.name) { [weak self] in self?.disconnect(id) }
+                let screen = Playback(title: worker.name, disconnect: { [weak self] in self?.disconnect(id) }, playerEngine: settings.playerEngine)
                 screen.remoteVolume(worker.senderDB)
                 screen.onError = onError
                 screen.onMediaError = { [weak self] message in self?.lastMediaError = message }

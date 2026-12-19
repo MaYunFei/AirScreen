@@ -30,3 +30,11 @@ if [[ ! -f "$cache/prefix/lib/libplist-2.0.a" ]]; then
     tar -xjf "$cache/libplist-2.7.0.tar.bz2" -C "$cache/libplist" --strip-components=1
     (cd "$cache/libplist" && export MACOSX_DEPLOYMENT_TARGET=13.0 && ./configure --prefix="$cache/prefix" --enable-static --disable-shared --without-cython --without-tools && make -j6 && make install)
 fi
+
+# VLCKit 3.6.0 binary package (LGPL-2.1) for the optional VLC playback engine.
+fetch "$cache/VLCKit-3.6.0.tar.xz" 23f8f7bb0f8e0321393f51ad5da65ea37ecbc1e148ac2d97fd9f05073ec01075 \
+    https://download.videolan.org/pub/cocoapods/prod/VLCKit-3.6.0-c73b779f-dd8bfdba.tar.xz
+if [[ ! -d "$cache/vlckit/VLCKit - binary package" ]]; then
+    mkdir -p "$cache/vlckit"
+    tar -xJf "$cache/VLCKit-3.6.0.tar.xz" -C "$cache/vlckit"
+fi

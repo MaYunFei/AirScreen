@@ -1,11 +1,12 @@
 import AppKit
 import AVFoundation
+import VLCKit
 import MediaSamples
 import AirScreenCore
 
 struct MediaPlaybackState { let status: String; let duration: Double; let position: Double; let rate: Float; let live: Bool }
 
-final class Playback: NSObject, NSWindowDelegate {
+final class Playback: NSObject, NSWindowDelegate, VLCMediaPlayerDelegate {
     private let decoder = ASMediaSamples()
     private let video = AVSampleBufferDisplayLayer()
     private let audio = AVSampleBufferAudioRenderer()
@@ -19,6 +20,20 @@ final class Playback: NSObject, NSWindowDelegate {
     private var hlsEnd: NSObjectProtocol?
     private var hlsControl: NSKeyValueObservation?
     private var hlsStall: NSObjectProtocol?
+    private var vlcPlayer: VLCMediaPlayer?
+    private var vlcView: NSView?
+    private var vlcSourceURL: URL?
+    private var vlcPendingPosition: Float?
+    private var vlcPauseAfterStart = false
+    // Frozen-frame covers kept on top of the video view while a restarted
+    // VLCKit player buffers its first frame after a seek, so the seek does
+    // not flash black. Removed (and their players stopped) on first frame.
+    private var vlcCoverViews: [NSView] = []
+    private var vlcCoverPlayers: [VLCMediaPlayer] = []
+    private var vlcSnapshotCoverView: NSImageView?
+    private var vlcPendingRestart: (fraction: Float, target: Double, token: UUID, path: String)?
+    private var vlcCoverRemovalScheduled = false
+    let playerEngine: PlayerEngine
     private var flvPlayback: FLVPlayback?
     private var prepareTask: Task<Void, Never>?
     private var mediaGeneration = UUID()
@@ -81,9 +96,15 @@ final class Playback: NSObject, NSWindowDelegate {
     var hasDirectSource: Bool { sourceURL != nil }
     func senderDidStop() { senderStopped = true }
 
-    init(title: String, disconnect: @escaping () -> Void) {
+    init(title: String, disconnect: @escaping () -> Void, playerEngine: PlayerEngine = .avFoundation) {
         self.title = title
         self.disconnect = disconnect
+        // Environment override wins (used for local A/B testing of the engines).
+        if let env = ProcessInfo.processInfo.environment["AIRSCREEN_PLAYER_ENGINE"] {
+            self.playerEngine = env == "avfoundation" ? .avFoundation : .vlc
+        } else {
+            self.playerEngine = playerEngine
+        }
         super.init()
         clock.addRenderer(video)
         clock.addRenderer(audio)
@@ -215,7 +236,38 @@ final class Playback: NSObject, NSWindowDelegate {
         endedByError = true
         mediaCommand?("eos")
     }
+    private func loadVLCPlayer(_ source: URL, token: UUID, attempt: Int) {
+        clearPlayer()
+        guard let surface = window?.contentView as? PlayerSurface else {
+            failOrRetry(URLError(.badServerResponse), token: token, attempt: attempt); return
+        }
+        let view = NSView()
+        view.wantsLayer = true
+        view.layer?.backgroundColor = NSColor.black.cgColor
+        view.frame = surface.bounds
+        view.autoresizingMask = [.width, .height]
+        if let controls = surface.controls {
+            surface.addSubview(view, positioned: .below, relativeTo: controls)
+        } else {
+            surface.addSubview(view)
+        }
+        vlcView = view
+        let media = VLCMedia(url: source)
+        media.addOption("network-caching=1000")
+        media.addOption("no-video-title-show=1")
+        let player = VLCMediaPlayer()
+        player.delegate = self
+        player.drawable = view
+        player.media = media
+        player.audio?.volume = Int32(volume * senderVolume * 100)
+        vlcPlayer = player
+        vlcSourceURL = source
+        DebugLog.shared.log("playback", "vlc-load", ["url": source.absoluteString, "attempt": String(attempt)])
+        if intendedPlaying { player.play() }
+        reportState()
+    }
     private func loadPlayer(_ source: URL, token: UUID, attempt: Int) {
+        if playerEngine == .vlc { loadVLCPlayer(source, token: token, attempt: attempt); return }
         let item = AVPlayerItem(url: source), player = AVPlayer()
         player.replaceCurrentItem(with: item)
         let layer = AVPlayerLayer(player: player)
@@ -225,7 +277,7 @@ final class Playback: NSObject, NSWindowDelegate {
         layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         hls = player; hlsLayer = layer
         player.automaticallyWaitsToMinimizeStalling = true
-        item.preferredForwardBufferDuration = 2
+        item.preferredForwardBufferDuration = isLive ? 2 : 10
         player.volume = volume * senderVolume
         hlsDisplay = layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
             DispatchQueue.main.async {
@@ -263,7 +315,56 @@ final class Playback: NSObject, NSWindowDelegate {
         if intendedPlaying { player.playImmediately(atRate: selectedRate) }
         reportState()
     }
+    private func reportStateVLC() {
+        guard let player = vlcPlayer, let media = player.media else { return }
+        let rawDuration = (media.length.value?.doubleValue ?? 0) / 1000
+        // libVLC's HLS demuxer reports .buffering for most of steady playback;
+        // readiness must be based on a parsed duration, not the Playing state,
+        // or the seek slider stays disabled except while paused.
+        let ready = rawDuration > 0 && player.state != .stopped && player.state != .ended && player.state != .error
+        if ready && !player.isSeekable && rawDuration <= 0 { isLive = true }
+        let duration = !isLive && rawDuration.isFinite ? max(0, rawDuration) : 0
+        if let initial = initialPosition, ready, (duration > 0 || isLive) {
+            initialPosition = nil
+            if !isLive { seekHLS(initial.1 ? initial.0 * duration : initial.0) }
+        }
+        let now = Date(), running = intendedPlaying && player.state != .paused && player.state != .stopped && player.state != .ended && player.state != .error
+        if isLive && lastReportRunning, let last = lastReportTime { liveElapsed += max(0, now.timeIntervalSince(last)) }
+        lastReportTime = now; lastReportRunning = running
+        var position = isLive ? liveElapsed : (player.time.value?.doubleValue ?? 0) / 1000
+        if !position.isFinite || position < 0 { position = 0 }
+        if let pending = pendingSeek {
+            position = pending
+            if abs(((player.time.value?.doubleValue ?? 0) / 1000) - pending) < 0.75 {
+                pendingSeek = nil; progressControl?.toolTip = L("播放进度")
+            }
+        }
+        pauseButton?.title = ""
+        pauseButton?.setAccessibilityLabel(intendedPlaying ? L("暂停") : L("播放"))
+        let symbol = intendedPlaying ? "pause.fill" : "play.fill"
+        pauseButton?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: pauseButton?.title)
+        centerPause?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: pauseButton?.title)
+        centerControls?.isHidden = !ready
+        seekButtons.forEach { $0.isEnabled = ready && !isLive && duration > 0 }
+        speedControl?.isHidden = false; speedControl?.isEnabled = ready && !isLive
+        speedControl?.selectItem(at: Self.rates.firstIndex(of: selectedRate) ?? 1)
+        timelineRow?.isHidden = isLive
+        progressControl?.isEnabled = ready && duration > 0 && !isLive
+        if progressControl?.isScrubbing != true {
+            progressControl?.maxValue = max(1, duration)
+            progressControl?.doubleValue = max(0, position)
+        }
+        progressControl?.updateTime(duration: duration)
+        refreshSaveButton()
+        DebugLog.shared.log("playback", "state", ["engine": "vlc", "position": String(position), "duration": String(duration), "rate": String(player.rate), "control": String(player.state.rawValue)])
+        let status = !intendedPlaying ? "PAUSED_PLAYBACK" : (!ready || !running ? "TRANSITIONING" : "PLAYING")
+        let rate = intendedPlaying ? (isLive ? 1 : selectedRate) : 0
+        onPlaybackState?(duration, max(0, position), intendedPlaying)
+        onState?(MediaPlaybackState(status: status, duration: duration, position: max(0, position), rate: rate, live: isLive))
+        mediaCommand?("state \(duration) \(max(0, position)) \(rate) \(ready ? 1 : 0) \(running ? 1 : 0)")
+    }
     private func reportState() {
+        if vlcPlayer != nil { reportStateVLC(); return }
         guard let player = hls, let item = player.currentItem else { return }
         if ProcessInfo.processInfo.environment["AIRSCREEN_SEEK_TRACE"] == "1" {
             let ranges = item.loadedTimeRanges.map { "\($0.timeRangeValue.start.seconds)+\($0.timeRangeValue.duration.seconds)" }.joined(separator: ",")
@@ -302,15 +403,108 @@ final class Playback: NSObject, NSWindowDelegate {
         }
         progressControl?.updateTime(duration: duration)
         refreshSaveButton()
-        DebugLog.shared.log("playback", "state", ["position": String(position), "duration": String(duration), "rate": String(player.rate), "control": String(player.timeControlStatus.rawValue)])
+        let accessEvent = item.accessLog()?.events.last
+        DebugLog.shared.log("playback", "state", ["position": String(position), "duration": String(duration), "rate": String(player.rate), "control": String(player.timeControlStatus.rawValue), "droppedFps": String(accessEvent?.numberOfDroppedVideoFrames ?? -1), "stalls": String(accessEvent?.numberOfStalls ?? -1), "bufferEmpty": String(item.isPlaybackBufferEmpty), "keepUp": String(item.isPlaybackLikelyToKeepUp), "bufferedAhead": String(item.loadedTimeRanges.map { $0.timeRangeValue.end.seconds }.max().map { max(0, $0 - position) } ?? -1)])
         let status = !intendedPlaying ? "PAUSED_PLAYBACK" : (!ready || player.timeControlStatus != .playing ? "TRANSITIONING" : "PLAYING")
         let rate = intendedPlaying ? (isLive ? 1 : selectedRate) : 0
         onPlaybackState?(duration, max(0, position), intendedPlaying)
         onState?(MediaPlaybackState(status: status, duration: duration, position: max(0, position), rate: rate, live: isLive))
         mediaCommand?("state \(duration) \(max(0, position)) \(rate) \(ready ? 1 : 0) \(running ? 1 : 0)")
     }
+    // Recreate the VLCKit player at the target position for a reliable seek.
+    // If a snapshot of the current frame was captured, it is shown as a cover
+    // on top while the fresh player buffers, so the seek does not flash black.
+    private func restartVLCPlayer(fraction: Float, target: Double, token: UUID, snapshotImage: NSImage?) {
+        guard let oldPlayer = vlcPlayer, let url = vlcSourceURL, let surface = window?.contentView as? PlayerSurface else { return }
+        let previousSnapshotCover = vlcSnapshotCoverView
+        let media = VLCMedia(url: url)
+        media.addOption("network-caching=1000")
+        media.addOption("no-video-title-show=1")
+        let fresh = VLCMediaPlayer()
+        fresh.delegate = self
+        let newView = NSView()
+        newView.wantsLayer = true
+        newView.layer?.backgroundColor = NSColor.black.cgColor
+        newView.frame = vlcView?.frame ?? surface.bounds
+        newView.autoresizingMask = [.width, .height]
+        if let currentView = vlcView {
+            surface.addSubview(newView, positioned: .below, relativeTo: currentView)
+        } else if let controls = surface.controls {
+            surface.addSubview(newView, positioned: .below, relativeTo: controls)
+        } else {
+            surface.addSubview(newView)
+        }
+        if let image = snapshotImage {
+            let cover = NSImageView(image: image)
+            cover.imageScaling = .scaleAxesIndependently
+            // Fit the video frame inside the view (letterbox like the video itself).
+            let bounds = newView.frame
+            let scale = min(bounds.width / max(image.size.width, 1), bounds.height / max(image.size.height, 1))
+            let size = NSSize(width: floor(image.size.width * scale), height: floor(image.size.height * scale))
+            cover.frame = NSRect(x: bounds.minX + (bounds.width - size.width) / 2, y: bounds.minY + (bounds.height - size.height) / 2, width: size.width, height: size.height)
+            cover.autoresizingMask = [.width, .height]
+            surface.addSubview(cover, positioned: .above, relativeTo: newView)
+            vlcSnapshotCoverView = cover
+        }
+        // The snapshot (if any) now hides the transition; stop and remove the
+        // old player and its view underneath it.
+        oldPlayer.delegate = nil; oldPlayer.stop()
+        if let oldView = vlcView, oldView !== newView { oldView.removeFromSuperview() }
+        previousSnapshotCover?.removeFromSuperview()
+        for view in vlcCoverViews { view.removeFromSuperview() }
+        for player in vlcCoverPlayers { player.delegate = nil; player.stop() }
+        vlcCoverViews.removeAll(); vlcCoverPlayers.removeAll()
+        vlcView = newView
+        fresh.drawable = newView
+        fresh.media = media
+        fresh.audio?.volume = Int32(volume * senderVolume * 100)
+        vlcPlayer = fresh
+        vlcPendingPosition = fraction
+        vlcPauseAfterStart = !intendedPlaying
+        vlcCoverRemovalScheduled = false
+        fresh.position = fraction
+        fresh.play()
+        DebugLog.shared.log("playback", "vlc-restarted", ["target": String(target), "snapshot": snapshotImage != nil ? "true" : "false"])
+        reportState()
+    }
     func seekHLS(_ seconds: Double) {
         guard !isLive, seconds.isFinite && seconds >= 0 else { return }
+        if let player = vlcPlayer {
+            let duration = (player.media?.length.value?.doubleValue ?? 0) / 1000
+            guard duration > 0, let url = vlcSourceURL else { initialPosition = (seconds, false); return }
+            let target = min(seconds, duration)
+            let fraction = Float(target / duration)
+            let currentPosition = (player.time.value?.doubleValue ?? 0) / 1000
+            if abs(currentPosition - target) < 0.5 { reportState(); return }
+            let token = UUID(); seekGeneration = token
+            pendingSeek = target
+            progressControl?.toolTip = L("正在定位…")
+            DebugLog.shared.log("playback", "seek", ["engine": "vlc", "target": String(target), "mode": "restart-snapshot"])
+            // Recreate the player session at the target (in-place libVLC HLS
+            // seeks often freeze the video pipeline while audio continues).
+            // First snapshot the current frame so it can cover the restart
+            // instead of flashing black; fall back to a plain restart on
+            // timeout if no snapshot arrives.
+            let path = NSTemporaryDirectory() + "airsreen-seek-\(token.uuidString).png"
+            // saveVideoSnapshotAt throws an uncaught NSException when there is
+            // no video output yet, so only snapshot once frames were actually
+            // presented; otherwise restart immediately without a cover frame.
+            let canSnapshot = player.hasVideoOut && (player.media?.statistics.displayedPictures ?? 0) > 0
+            if canSnapshot {
+                vlcPendingRestart = (fraction, target, token, path)
+                player.saveVideoSnapshot(at: path, withWidth: 0, andHeight: 0)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, weak player] in
+                    guard let self = self, let player = player, self.vlcPlayer === player,
+                          let pending = self.vlcPendingRestart, pending.token == token else { return }
+                    self.vlcPendingRestart = nil
+                    self.restartVLCPlayer(fraction: pending.fraction, target: pending.target, token: token, snapshotImage: player.lastSnapshot ?? NSImage(contentsOfFile: pending.path))
+                }
+            } else {
+                restartVLCPlayer(fraction: fraction, target: target, token: token, snapshotImage: nil)
+            }
+            reportState()
+            return
+        }
         guard let player = hls, let duration = player.currentItem?.duration.seconds, duration.isFinite && duration > 0 else {
             initialPosition = (seconds, false); return
         }
@@ -339,6 +533,15 @@ final class Playback: NSObject, NSWindowDelegate {
     }
     func setRateHLS(_ playing: Bool) {
         intendedPlaying = playing
+        if let player = vlcPlayer {
+            if playing {
+                player.rate = isLive ? 1 : selectedRate
+                player.play()
+                if window?.isMiniaturized == true || window?.isVisible == false { bringToFront() }
+            } else { player.pause() }
+            reportState()
+            return
+        }
         if playing {
             hls?.playImmediately(atRate: isLive ? 1 : selectedRate)
             if window?.isMiniaturized == true || window?.isVisible == false { bringToFront() }
@@ -352,6 +555,16 @@ final class Playback: NSObject, NSWindowDelegate {
         if resume { setRateHLS(true) }; return true
     }
     private func clearPlayer() {
+        if let player = vlcPlayer {
+            player.delegate = nil; player.stop(); vlcPlayer = nil
+        }
+        vlcView?.removeFromSuperview(); vlcView = nil
+        vlcSnapshotCoverView?.removeFromSuperview(); vlcSnapshotCoverView = nil
+        vlcPendingRestart = nil
+        for cover in vlcCoverPlayers { cover.delegate = nil; cover.stop() }
+        for view in vlcCoverViews { view.removeFromSuperview() }
+        vlcCoverPlayers.removeAll(); vlcCoverViews.removeAll()
+        vlcSourceURL = nil; vlcPendingPosition = nil; vlcPauseAfterStart = false
         hlsDisplay = nil; hlsStatus = nil; hlsControl = nil
         if let observer = hlsTime { hls?.removeTimeObserver(observer) }
         for observer in [hlsEnd, hlsStall] { if let observer = observer { NotificationCenter.default.removeObserver(observer) } }
@@ -367,8 +580,8 @@ final class Playback: NSObject, NSWindowDelegate {
         speedControl?.isHidden = true; timelineRow?.isHidden = true
         hasDisplayedVideo = false; pendingSeek = nil; initialPosition = nil; lastReportTime = nil; lastReportRunning = false
     }
-    func remoteVolume(_ db: Float) { senderVolume = db <= -144 ? 0 : min(1, pow(10, db / 20)); audio.volume = volume * senderVolume; hls?.volume = audio.volume }
-    @objc private func changeVolume(_ control: NSSlider) { volume = control.floatValue; audio.volume = volume * senderVolume; hls?.volume = audio.volume; onLocalVolume?(volume) }
+    func remoteVolume(_ db: Float) { senderVolume = db <= -144 ? 0 : min(1, pow(10, db / 20)); audio.volume = volume * senderVolume; hls?.volume = audio.volume; vlcPlayer?.audio?.volume = Int32(volume * senderVolume * 100) }
+    @objc private func changeVolume(_ control: NSSlider) { volume = control.floatValue; audio.volume = volume * senderVolume; hls?.volume = audio.volume; vlcPlayer?.audio?.volume = Int32(volume * senderVolume * 100); onLocalVolume?(volume) }
     @objc private func adjustPicture(_ button: NSButton) {
         picturePanel.changed = { [weak self] value in
             guard let self = self else { return }
@@ -377,6 +590,7 @@ final class Playback: NSObject, NSWindowDelegate {
             let transform = CATransform3DMakeScale(value.flipped ? -1 : 1, 1, 1)
             self.video.transform = transform
             self.hlsLayer?.transform = transform
+            self.vlcView?.layer?.transform = transform
         }
         picturePanel.show(button)
     }
@@ -392,7 +606,11 @@ final class Playback: NSObject, NSWindowDelegate {
     }
     @objc private func rewindTen() { skip(-10) }
     @objc private func forwardTen() { skip(10) }
-    private func skip(_ delta: Double) { seekHLS(max(0, (pendingSeek ?? hls?.currentTime().seconds ?? 0) + delta)); reportState() }
+    private var currentPositionSeconds: Double {
+        if let player = vlcPlayer { return (player.time.value?.doubleValue ?? 0) / 1000 }
+        return hls?.currentTime().seconds ?? 0
+    }
+    private func skip(_ delta: Double) { seekHLS(max(0, (pendingSeek ?? currentPositionSeconds) + delta)); reportState() }
     @objc private func showVolume() { volumeSlider?.isHidden.toggle() }
     @objc private func changePosition(_ sender: NSSlider) { seekHLS(sender.doubleValue); reportState() }
     @objc private func saveVideo() {
@@ -429,7 +647,10 @@ final class Playback: NSObject, NSWindowDelegate {
 
     private func present() {
         guard window == nil else { bringToFront(); return }
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 405),
+        let initialRect = ProcessInfo.processInfo.environment["AIRSCREEN_FULLSCREEN"] == "1"
+            ? (NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 720, height: 405))
+            : NSRect(x: 0, y: 0, width: 720, height: 405)
+        let window = NSWindow(contentRect: initialRect,
                               styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = title
         window.collectionBehavior = [.fullScreenPrimary, .managed, .moveToActiveSpace]
@@ -517,7 +738,7 @@ final class Playback: NSObject, NSWindowDelegate {
         surface.controls = controls
         surface.middle = middle
         surface.largeButtons = [previous, back, central, forward, next]
-        surface.togglePlayback = { [weak self] in if self?.hls != nil { self?.togglePause() } }
+        surface.togglePlayback = { [weak self] in if self?.hls != nil || self?.vlcPlayer != nil { self?.togglePause() } }
         window.contentView = surface
         window.contentMinSize = CGSize(width: 540, height: 300)
         window.center()
@@ -553,6 +774,73 @@ final class Playback: NSObject, NSWindowDelegate {
     func windowDidEnterFullScreen(_ notification: Notification) { onWindowsChanged?() }
     func windowDidExitFullScreen(_ notification: Notification) { onWindowsChanged?() }
     func windowShouldClose(_ sender: NSWindow) -> Bool { disconnect(); return false }
+    private func removeVLCovers() {
+        let views = vlcCoverViews + [vlcSnapshotCoverView].compactMap { $0 }
+        guard !views.isEmpty || !vlcCoverPlayers.isEmpty else { return }
+        let players = vlcCoverPlayers
+        vlcCoverViews.removeAll(); vlcCoverPlayers.removeAll(); vlcSnapshotCoverView = nil
+        for view in views { view.removeFromSuperview() }
+        for player in players { player.delegate = nil; player.stop() }
+    }
+}
+
+// MARK: - VLCKit delegate (direct-stream playback on the VLC engine)
+
+extension Playback {
+    func mediaPlayerStateChanged(_ notification: Notification) {
+        guard let player = notification.object as? VLCMediaPlayer, player === vlcPlayer else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.vlcPlayer === player else { return }
+            switch player.state {
+            case .playing:
+                self.hasDisplayedVideo = true; self.audioLabel?.isHidden = true
+                if let fraction = self.vlcPendingPosition {
+                    self.vlcPendingPosition = nil
+                    player.position = fraction
+                }
+                player.rate = self.isLive ? 1 : self.selectedRate
+                if self.vlcPauseAfterStart {
+                    self.vlcPauseAfterStart = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self, weak player] in
+                        guard let self = self, let player = player, self.vlcPlayer === player, !self.intendedPlaying else { return }
+                        player.pause()
+                        self.reportState()
+                    }
+                }
+            case .ended:
+                self.didReachEnd = true; self.intendedPlaying = false; self.mediaCommand?("eos")
+                if self.senderStopped { self.onPlaybackEnded?() }
+            case .error:
+                self.failOrRetry(URLError(.cannotDecodeContentData), token: self.mediaGeneration, attempt: 2)
+            default:
+                break
+            }
+            self.reportState()
+        }
+    }
+    func mediaPlayerSnapshot(_ notification: Notification) {
+        guard let player = notification.object as? VLCMediaPlayer, player === vlcPlayer, let pending = vlcPendingRestart else { return }
+        vlcPendingRestart = nil
+        let image = player.lastSnapshot ?? NSImage(contentsOfFile: pending.path)
+        DebugLog.shared.log("playback", "vlc-snapshot", ["haveImage": image != nil ? "true" : "false"])
+        restartVLCPlayer(fraction: pending.fraction, target: pending.target, token: pending.token, snapshotImage: image)
+    }
+    func mediaPlayerTimeChanged(_ notification: Notification) {
+        guard let player = notification.object as? VLCMediaPlayer, player === vlcPlayer else { return }
+        // displayedPictures counts frames actually presented, unlike the
+        // Playing state which only means the input started. Use it to time
+        // the cover swap after a seek-restart.
+        if (vlcSnapshotCoverView != nil || !vlcCoverViews.isEmpty), !vlcCoverRemovalScheduled,
+           let media = player.media, media.statistics.displayedPictures > 0 {
+            vlcCoverRemovalScheduled = true
+            DispatchQueue.main.async { [weak self, weak player] in
+                guard let self = self, let player = player, self.vlcPlayer === player else { return }
+                self.removeVLCovers()
+            }
+        }
+        if let last = lastReportTime, Date().timeIntervalSince(last) < 0.4 { return }
+        DispatchQueue.main.async { [weak self] in self?.reportState() }
+    }
 }
 
 final class PlayerSurface: NSView {
