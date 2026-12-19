@@ -269,10 +269,11 @@ final class DLNAService {
         let body = Data(eventBody(sub.path).utf8)
         let headers = ["CONTENT-TYPE":"text/xml; charset=\"utf-8\"","NT":"upnp:event","NTS":"upnp:propchange","SID":sid,"SEQ":"\(sub.sequence)"]
         sub.sequence = sub.sequence == UInt32.max ? 1 : sub.sequence + 1; sub.busy = true; sub.pending = false; subscribers[sid] = sub
+        let callbacks = sub.callbacks
         Task { @MainActor [weak self] in
             guard let self = self else { return }
             var delivered = false
-            for callback in sub.callbacks {
+            for callback in callbacks {
                 guard self.subscribers[sid] != nil else { return }
                 var request = URLRequest(url: callback); request.httpMethod = "NOTIFY"; request.timeoutInterval = 5
                 request.httpBody = body
