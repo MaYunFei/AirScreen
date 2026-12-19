@@ -78,10 +78,11 @@ final class DLNAService {
     private func play() {
         guard let url = currentURL else { return }
         if state == "STOPPED", playback != nil { stopPlayback() }
+        if let existing = playback, existing.playerEngine != settings.playerEngine { stopPlayback() }
         if let playback = playback { _ = playback.setSpeed(speed); publish(); return }
         let token = UUID(); generation = token
         state = "TRANSITIONING"; transportStatus = "OK"
-        let player = Playback(title: title) { [weak self] in self?.stopPlayback() }
+        let player = Playback(title: title, disconnect: { [weak self] in self?.stopPlayback() }, playerEngine: settings.playerEngine)
         playback = player
         player.mediaTitle = title == L("DLNA 视频") || title == "DLNA" ? nil : title
         player.onError = onError

@@ -215,6 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updated.playerEngine = playerEngineMenu.indexOfSelectedItem == 0 ? .vlc : .avFoundation
         updated.save()
         receiver.configure(updated)
+        dlna.configure(updated)
     }
     @objc private func toggleDebug() {
         DebugLog.shared.setEnabled(debug.state == .on)
