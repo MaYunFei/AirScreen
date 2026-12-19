@@ -197,6 +197,7 @@ final class Playback: NSObject, NSWindowDelegate {
             return
         }
         let message = MediaFailure.message(error)
+        DebugLog.shared.log("playback", "fail-or-retry-final", ["message": message, "error": String(describing: error), "attempt": String(attempt), "displayed": String(hasDisplayedVideo)])
         audioLabel?.stringValue = message; audioLabel?.isHidden = false
         intendedPlaying = false; hls?.pause()
         onMediaError?(message)
@@ -224,7 +225,7 @@ final class Playback: NSObject, NSWindowDelegate {
         hlsStatus = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             DispatchQueue.main.async {
                 guard let self = self, self.mediaGeneration == token, self.hls?.currentItem === item else { return }
-                if item.status == .failed { self.failOrRetry(self.lastFetchError ?? item.error ?? URLError(.cannotDecodeContentData), token: token, attempt: attempt) }
+                if item.status == .failed { DebugLog.shared.log("playback", "item-failed", ["error": String(describing: item.error as Any), "lastFetchError": String(describing: self.lastFetchError as Any)]); self.failOrRetry(self.lastFetchError ?? item.error ?? URLError(.cannotDecodeContentData), token: token, attempt: attempt) }
                 else { self.reportState() }
             }
         }
@@ -237,6 +238,7 @@ final class Playback: NSObject, NSWindowDelegate {
         }
         hlsEnd = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             guard let self = self, self.mediaGeneration == token else { return }
+            DebugLog.shared.log("playback", "did-play-to-end", ["duration": String(item.duration.seconds), "status": String(item.status.rawValue)])
             self.intendedPlaying = false; self.mediaCommand?("eos")
         }
         hlsStall = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] notification in
