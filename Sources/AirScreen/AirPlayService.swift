@@ -12,10 +12,19 @@ private final class Worker {
     var senderDB: Float = 0
     var senderHost: String?
     var port: Int?
-    func control(_ text: String) { DebugLog.shared.log("airplay", "control", ["command": text]); try? input.fileHandleForWriting.write(contentsOf: Data((text + "\n").utf8)) }
-    func stop() {
-        control("quit")
+    var engineStopped = false
+    func control(_ text: String) {
+        guard !engineStopped else { return }
+        DebugLog.shared.log("airplay", "control", ["command": text]); try? input.fileHandleForWriting.write(contentsOf: Data((text + "\n").utf8))
+    }
+    func stopEngine() {
+        guard !engineStopped else { return }
+        try? input.fileHandleForWriting.write(contentsOf: Data("quit\n".utf8))
+        engineStopped = true
         try? input.fileHandleForWriting.close()
+    }
+    func stop() {
+        stopEngine()
         playback?.close()
         playback = nil
     }
@@ -23,6 +32,9 @@ private final class Worker {
 
 final class AirPlayService {
     private var workers: [UUID: Worker] = [:]
+    // Playbacks whose AirPlay sender has gone away but which keep playing
+    // locally from their saved source URL. Keyed by the original worker id.
+    private var detachedPlaybacks: [UUID: Playback] = [:]
     private var accepting: UUID?
     private var running = false
     private var failures = 0
@@ -32,8 +44,8 @@ final class AirPlayService {
     var onWindowsChanged: (() -> Void)?
     var onError: ((String) -> Void)?
     var settings: ReceiverSettings
-    var sessions: [(UUID, String)] { workers.compactMap { $0.value.playback != nil ? ($0.key, $0.value.name) : nil } }
-    var windows: [NSWindow] { workers.values.compactMap { $0.playback?.window } }
+    var sessions: [(UUID, String)] { workers.compactMap { $0.value.playback != nil ? ($0.key, $0.value.name) : nil } + detachedPlaybacks.map { ($0.key, $0.value.mediaTitle ?? $0.value.window?.title ?? "AirPlay") } }
+    var windows: [NSWindow] { workers.values.compactMap { $0.playback?.window } + detachedPlaybacks.values.compactMap { $0.window } }
     init(settings: ReceiverSettings) { self.settings = settings }
 
     func start() {
@@ -45,6 +57,8 @@ final class AirPlayService {
         retry?.cancel()
         for worker in workers.values { worker.stop() }
         workers.removeAll()
+        for playback in detachedPlaybacks.values { playback.close() }
+        detachedPlaybacks.removeAll()
         accepting = nil
     }
     func configure(_ new: ReceiverSettings) {
@@ -54,8 +68,11 @@ final class AirPlayService {
             retire(worker)
         } else if running { launch() }
     }
-    func disconnect(_ id: UUID) { workers[id]?.stop() }
-    func show(_ id: UUID) { workers[id]?.playback?.window?.makeKeyAndOrderFront(nil) }
+    func disconnect(_ id: UUID) {
+        if let playback = detachedPlaybacks.removeValue(forKey: id) { playback.onPlaybackEnded = nil; playback.close(); return }
+        workers[id]?.stop()
+    }
+    func show(_ id: UUID) { (workers[id]?.playback ?? detachedPlaybacks[id])?.window?.makeKeyAndOrderFront(nil) }
 
     private func retire(_ worker: Worker) {
         guard !worker.retiring else { return }
@@ -155,8 +172,26 @@ final class AirPlayService {
         case 87: // The previous name is withdrawn before publishing its replacement.
             if accepting == id { accepting = nil; launch() }
             if worker.playback == nil { worker.stop() }
-        case 69:
-            if worker.playback != nil { worker.stop() }
+        case 69: // 'E': sender teardown/reset, or the engine echoing our own eos.
+            if let playback = worker.playback {
+                if playback.didReachEnd || playback.endedByError || !playback.hasDirectSource {
+                    worker.stop()
+                } else if detachedPlaybacks[id] == nil {
+                    // Sender stopped mid-stream: keep playing from the saved
+                    // source. The relay and AVPlayer live in this process and
+                    // do not need the AirPlay engine any more.
+                    playback.senderDidStop()
+                    playback.onPlaybackEnded = { [weak self, weak playback] in
+                        guard let self = self, let playback = playback else { return }
+                        self.detachedPlaybacks.removeValue(forKey: id)
+                        playback.close()
+                    }
+                    detachedPlaybacks[id] = playback
+                    worker.playback = nil
+                    worker.stopEngine()
+                    DebugLog.shared.log("airplay", "sender-stopped-keep-playing", ["id": id.uuidString])
+                }
+            }
         default: break
         }
     }

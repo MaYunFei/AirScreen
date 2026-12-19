@@ -70,6 +70,16 @@ final class Playback: NSObject, NSWindowDelegate {
     var onError: ((String) -> Void)?
     var onMediaError: ((String) -> Void)?
     var onWindowsChanged: (() -> Void)?
+    // Sender-stop keep-playing: set when the AirPlay sender tears down the
+    // session while a direct (HLS/MP4) source is loaded locally. Playback
+    // then continues from sourceURL via the Swift-side relay until the
+    // stream ends naturally or the user closes the window.
+    private(set) var senderStopped = false
+    private(set) var didReachEnd = false
+    private(set) var endedByError = false
+    var onPlaybackEnded: (() -> Void)?
+    var hasDirectSource: Bool { sourceURL != nil }
+    func senderDidStop() { senderStopped = true }
 
     init(title: String, disconnect: @escaping () -> Void) {
         self.title = title
@@ -127,6 +137,7 @@ final class Playback: NSObject, NSWindowDelegate {
     func playHLS(_ url: URL, start: Double, fraction: Bool = false, context: MediaHTTPContext = MediaHTTPContext(),
                  command: @escaping (String) -> Void) {
         stopHLS()
+        senderStopped = false; didReachEnd = false; endedByError = false; onPlaybackEnded = nil
         let token = UUID(); mediaGeneration = token
         sourceURL = url; mediaContext = context; mediaCommand = command
         intendedPlaying = true; selectedRate = 1; isLive = false; liveElapsed = 0
@@ -201,6 +212,7 @@ final class Playback: NSObject, NSWindowDelegate {
         audioLabel?.stringValue = message; audioLabel?.isHidden = false
         intendedPlaying = false; hls?.pause()
         onMediaError?(message)
+        endedByError = true
         mediaCommand?("eos")
     }
     private func loadPlayer(_ source: URL, token: UUID, attempt: Int) {
@@ -239,7 +251,9 @@ final class Playback: NSObject, NSWindowDelegate {
         hlsEnd = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             guard let self = self, self.mediaGeneration == token else { return }
             DebugLog.shared.log("playback", "did-play-to-end", ["duration": String(item.duration.seconds), "status": String(item.status.rawValue)])
+            self.didReachEnd = true
             self.intendedPlaying = false; self.mediaCommand?("eos")
+            if self.senderStopped { self.onPlaybackEnded?() }
         }
         hlsStall = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] notification in
             guard let self = self, self.mediaGeneration == token else { return }
