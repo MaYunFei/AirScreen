@@ -114,8 +114,10 @@ final class HLSPlaylistRelay {
                         if !head { try await self.send(client, body) }; return
                     }
                     guard let source = self.sources[path] else {
+                        DebugLog.shared.log("relay", "unknown-path", ["path": path])
                         try await self.send(client, header: "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"); return
                     }
+                    DebugLog.shared.log("relay", "request", ["path": path, "head": String(head), "playlist": String(source.playlist), "range": range ?? "", "url": source.url.absoluteString])
                     self.tick += 1; self.sources[path]?.used = self.tick
                     var request = try self.http.context.request(source.url)
                     if head && !source.playlist { request.httpMethod = "HEAD" }
@@ -144,6 +146,7 @@ final class HLSPlaylistRelay {
                         let text = String(decoding: data, as: UTF8.self)
                         if text.contains("#EXTINF:") { self.onPlaylist?(!text.contains("#EXT-X-ENDLIST")) }
                         let body = Data(try self.rewrite(text, base: response.url ?? source.url).utf8)
+                        DebugLog.shared.log("relay", "playlist-served", ["bytes": String(body.count), "head": String(head), "firstLines": String(decoding: body.prefix(300), as: UTF8.self)])
                         try await self.send(client, header: "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n")
                         headersSent = true
                         if !head { try await self.send(client, body) }; return
@@ -158,6 +161,17 @@ final class HLSPlaylistRelay {
                     var header = "HTTP/1.1 \(response.statusCode) OK\r\nConnection: close\r\n"
                     for key in ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"] {
                         if let value = response.value(forHTTPHeaderField: key) { header += "\(key): \(value)\r\n" }
+                    }
+                    // Some CDNs answer a Range request with 206 but no Content-Range;
+                    // AVPlayer's byte-range HLS loader rejects such segments. Synthesize it.
+                    if response.value(forHTTPHeaderField: "Content-Range") == nil, response.statusCode == 206,
+                       let range, let eq = range.firstIndex(of: "="), range[range.index(after: eq)...].hasPrefix("bytes=") == false,
+                       let dash = range[eq...].firstIndex(of: "-"),
+                       let start = Int(range[range.index(after: eq)..<dash]),
+                       let length = response.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init), length > 0 {
+                        let end = start + length - 1
+                        let total = response.value(forHTTPHeaderField: "x-length") ?? String(start + length)
+                        header += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
                     }
                     try await self.send(client, header: header + "\r\n"); headersSent = true
                     if head { return }
@@ -200,6 +214,23 @@ final class HLSPlaylistRelay {
         return try manifest.components(separatedBy: .newlines).map { raw -> String in
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.hasPrefix("#") {
+                // AVPlayer's playlist parser is stricter than GStreamer's: byte-range
+                // playlists must declare version 4+, and EXTINF durations must be
+                // decimal-floating-point. Normalize both instead of failing with -12642.
+                if line.hasPrefix("#EXT-X-VERSION:") {
+                    let declared = Int(line.dropFirst("#EXT-X-VERSION:".count)) ?? 3
+                    return "#EXT-X-VERSION:\(max(declared, 4))"
+                }
+                if line.hasPrefix("#EXTINF:") {
+                    let rest = line.dropFirst("#EXTINF:".count)
+                    if let comma = rest.firstIndex(of: ",") {
+                        let duration = rest[..<comma]
+                        if !duration.contains("."), Double(duration) != nil {
+                            return "#EXTINF:\(duration).000\(rest[comma...])"
+                        }
+                    }
+                    return line
+                }
                 if line.hasPrefix("#EXT-X-STREAM-INF:") { nextIsVariant = true }
                 let regex = try NSRegularExpression(pattern: #"URI="([^"]*)""#)
                 var result = line
