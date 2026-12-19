@@ -122,9 +122,37 @@ final class HLSPlaylistRelay {
                     var request = try self.http.context.request(source.url)
                     if head && !source.playlist { request.httpMethod = "HEAD" }
                     if !source.playlist, let range = range { request.setValue(range, forHTTPHeaderField: "Range") }
-                    let (stream, response) = try await self.http.session.bytes(for: request)
-                    defer { stream.task.cancel() }
-                    guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                    // Fast path: playlists and byte-range segment requests are finite
+                    // bodies. Reading them via data(for:) avoids the per-byte
+                    // AsyncBytes iteration below, which caps throughput far below
+                    // video bitrates and starves AVPlayer. Truly open-ended streams
+                    // (live FLV without a Range) keep the streaming path.
+                    let relayStart = Date()
+                    // Finite bodies only: playlists, segment files, and bounded
+                    // Range requests. A whole-file Range over a large MP4 (or an
+                    // open-ended live FLV) stays on the streaming path.
+                    let rangeLength: Int? = range.flatMap { value in
+                        let bounds = value.dropFirst("bytes=".count).split(separator: "-", omittingEmptySubsequences: false)
+                        guard bounds.count == 2, let start = Int(bounds[0]), let end = Int(bounds[1]), end >= start else { return nil }
+                        return end - start + 1
+                    }
+                    let finiteExtension = ["ts", "m4s", "mp4", "mov", "m4v", "aac", "mp3"].contains(source.url.pathExtension.lowercased())
+                    let buffered = source.playlist || ((finiteExtension || range != nil) && (rangeLength ?? 0) <= 64 * 1024 * 1024 && (range == nil || rangeLength != nil))
+                    let response: HTTPURLResponse
+                    var bufferedBody: Data?
+                    var streamIterator: URLSession.AsyncBytes.AsyncIterator?
+                    var streamTask: URLSessionDataTask?
+                    if buffered {
+                        let (data, resp) = try await self.http.session.data(for: request)
+                        guard let resp = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                        response = resp; bufferedBody = data
+                    } else {
+                        let (stream, resp) = try await self.http.session.bytes(for: request)
+                        streamTask = stream.task
+                        guard let resp = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                        response = resp; streamIterator = stream.makeAsyncIterator()
+                    }
+                    defer { streamTask?.cancel() }
                     DebugLog.shared.log("relay", "response", ["url": source.url.absoluteString, "status": String(response.statusCode), "length": String(response.expectedContentLength), "range": range ?? "", "type": response.mimeType ?? ""])
                     guard (200..<300).contains(response.statusCode) else {
                         self.onFailure?(MediaHTTPError(status: response.statusCode))
@@ -132,7 +160,40 @@ final class HLSPlaylistRelay {
                         if let range = response.value(forHTTPHeaderField: "Content-Range") { extra = "Content-Range: \(range)\r\n" }
                         try await self.send(client, header: "HTTP/1.1 \(response.statusCode) Error\r\n\(extra)Content-Length: 0\r\nConnection: close\r\n\r\n"); return
                     }
-                    var iterator = stream.makeAsyncIterator(), prefix = Data()
+                    if let body = bufferedBody {
+                        let elapsed = Int(Date().timeIntervalSince(relayStart) * 1000)
+                        if body.starts(with: Data("#EXTM3U".utf8)) {
+                            guard body.count <= 2_000_000 else { throw URLError(.dataLengthExceedsMaximum) }
+                            let text = String(decoding: body, as: UTF8.self)
+                            if text.contains("#EXTINF:") { self.onPlaylist?(!text.contains("#EXT-X-ENDLIST")) }
+                            let rewritten = Data(try self.rewrite(text, base: response.url ?? source.url).utf8)
+                            try await self.send(client, header: "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: \(rewritten.count)\r\nConnection: close\r\n\r\n")
+                            headersSent = true
+                            if !head { try await self.send(client, rewritten) }
+                            DebugLog.shared.log("relay", "buffered-served", ["bytes": String(rewritten.count), "ms": String(elapsed), "playlist": "true"])
+                            return
+                        }
+                        var served = body
+                        if served.starts(with: Data([70, 76, 86, 1])) { FLVHeader.patch(&served) }
+                        var header = "HTTP/1.1 \(response.statusCode) OK\r\nConnection: close\r\n"
+                        for key in ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"] {
+                            if let value = response.value(forHTTPHeaderField: key) { header += "\(key): \(value)\r\n" }
+                        }
+                        if response.value(forHTTPHeaderField: "Content-Range") == nil, response.statusCode == 206,
+                           let range, let eq = range.firstIndex(of: "="),
+                           let dash = range[eq...].firstIndex(of: "-"),
+                           let start = Int(range[range.index(after: eq)..<dash]),
+                           let length = response.value(forHTTPHeaderField: "Content-Length").flatMap(Int.init), length > 0 {
+                            let end = start + length - 1
+                            let total = response.value(forHTTPHeaderField: "x-length") ?? String(start + length)
+                            header += "Content-Range: bytes \(start)-\(end)/\(total)\r\n"
+                        }
+                        try await self.send(client, header: header + "\r\n"); headersSent = true
+                        if !head { try await self.send(client, served) }
+                        DebugLog.shared.log("relay", "buffered-served", ["bytes": String(served.count), "ms": String(elapsed), "playlist": "false"])
+                        return
+                    }
+                    var iterator = streamIterator!, prefix = Data()
                     if !head || source.playlist {
                         prefix = try await Self.readChunk(&iterator, limit: 9)
                     }
