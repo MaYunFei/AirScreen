@@ -33,6 +33,30 @@ final class Playback: NSObject, NSWindowDelegate, VLCMediaPlayerDelegate {
     private var vlcSnapshotCoverView: NSImageView?
     private var vlcPendingRestart: (fraction: Float, target: Double, token: UUID, path: String)?
     private var vlcCoverRemovalScheduled = false
+    private var vlcRateRampToken = UUID()
+    private var vlcRamping = false
+    // libVLC skips a chunk of audio when the playback rate changes by more
+    // than ~0.2x in one step (videolan#13787). Ramp rate changes in small
+    // steps so switching speed does not punch a hole in the audio.
+    private func rampVLCRate(to target: Float) {
+        guard let player = vlcPlayer else { return }
+        guard !isLive else { player.rate = 1; return }
+        let token = UUID(); vlcRateRampToken = token; vlcRamping = true
+        func step() {
+            guard vlcPlayer === player, vlcRateRampToken == token else { return }
+            let current = player.rate
+            let diff = target - current
+            if abs(diff) <= 0.201 {
+                player.rate = target; self.vlcRamping = false; return
+            }
+            player.rate = current + (diff > 0 ? 0.2 : -0.2)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                guard let self = self else { return }
+                step()
+            }
+        }
+        step()
+    }
     let playerEngine: PlayerEngine
     private var flvPlayback: FLVPlayback?
     private var prepareTask: Task<Void, Never>?
@@ -324,6 +348,10 @@ final class Playback: NSObject, NSWindowDelegate, VLCMediaPlayerDelegate {
         let ready = rawDuration > 0 && player.state != .stopped && player.state != .ended && player.state != .error
         if ready && !player.isSeekable && rawDuration <= 0 { isLive = true }
         let duration = !isLive && rawDuration.isFinite ? max(0, rawDuration) : 0
+        // libVLC drops rate changes made while it reports .buffering (the
+        // steady state for HLS); reapply the selected rate on every report
+        // so it takes effect as soon as the demuxer can apply it.
+        if intendedPlaying && !isLive && !vlcRamping && abs(player.rate - selectedRate) > 0.01 { player.rate = selectedRate }
         if let initial = initialPosition, ready, (duration > 0 || isLive) {
             initialPosition = nil
             if !isLive { seekHLS(initial.1 ? initial.0 * duration : initial.0) }
@@ -535,7 +563,7 @@ final class Playback: NSObject, NSWindowDelegate, VLCMediaPlayerDelegate {
         intendedPlaying = playing
         if let player = vlcPlayer {
             if playing {
-                player.rate = isLive ? 1 : selectedRate
+                rampVLCRate(to: isLive ? 1 : selectedRate)
                 player.play()
                 if window?.isMiniaturized == true || window?.isVisible == false { bringToFront() }
             } else { player.pause() }
@@ -549,7 +577,7 @@ final class Playback: NSObject, NSWindowDelegate, VLCMediaPlayerDelegate {
         reportState()
     }
     @discardableResult func setSpeed(_ rate: Float, resume: Bool = true) -> Bool {
-        guard Self.rates.contains(rate), !isLive || rate == 1 else { return false }
+        guard rate >= 0.25, rate <= 4, !isLive || rate == 1 else { return false }
         // A sender's ordinary Play(1) resumes the locally selected speed.
         if rate != 1 { selectedRate = rate }
         if resume { setRateHLS(true) }; return true
@@ -602,7 +630,7 @@ final class Playback: NSObject, NSWindowDelegate, VLCMediaPlayerDelegate {
     @objc private func togglePause() { setRateHLS(!intendedPlaying) }
     @objc private func changeSpeed(_ sender: NSPopUpButton) {
         selectedRate = Self.rates[sender.indexOfSelectedItem]
-        if intendedPlaying { hls?.rate = selectedRate }; reportState()
+        if intendedPlaying { hls?.rate = selectedRate; rampVLCRate(to: selectedRate) }; reportState()
     }
     @objc private func rewindTen() { skip(-10) }
     @objc private func forwardTen() { skip(10) }
@@ -798,7 +826,7 @@ extension Playback {
                     self.vlcPendingPosition = nil
                     player.position = fraction
                 }
-                player.rate = self.isLive ? 1 : self.selectedRate
+                if !self.vlcRamping { player.rate = self.isLive ? 1 : self.selectedRate }
                 if self.vlcPauseAfterStart {
                     self.vlcPauseAfterStart = false
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self, weak player] in
