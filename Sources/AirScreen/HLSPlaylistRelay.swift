@@ -10,6 +10,15 @@ final class HLSPlaylistRelay {
     private var sources: [String: Source] = [:]
     private var paths: [URL: String] = [:]
     private var tick: UInt64 = 0
+    // Per-cast in-memory caches. Seek restarts (notably the VLC engine, which
+    // rebuilds its player) re-request the playlist and nearby segments;
+    // without a cache every seek re-downloads them from the CDN, even ones
+    // already played. Bounded so long streams cannot grow memory without limit.
+    private var playlistCache: [URL: Data] = [:]
+    private var segmentCache: [URL: (body: Data, type: String)] = [:]
+    private var segmentCacheOrder: [URL] = []
+    private var segmentCacheBytes = 0
+    private static let segmentCacheLimit = 96 * 1024 * 1024
     private var clients: [ObjectIdentifier: NWConnection] = [:]
     private var tasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var stopped = false
@@ -119,6 +128,19 @@ final class HLSPlaylistRelay {
                     }
                     DebugLog.shared.log("relay", "request", ["path": path, "head": String(head), "playlist": String(source.playlist), "range": range ?? "", "url": source.url.absoluteString])
                     self.tick += 1; self.sources[path]?.used = self.tick
+                    if head == false, let cached = source.playlist ? playlistCache[source.url] : nil {
+                        DebugLog.shared.log("relay", "cache-hit", ["url": source.url.absoluteString, "playlist": "true"])
+                        try await self.send(client, header: "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: \(cached.count)\r\nConnection: close\r\n\r\n")
+                        headersSent = true
+                        try await self.send(client, cached); return
+                    }
+                    if head == false, range == nil, let cached = segmentCache[source.url] {
+                        touchSegment(source.url)
+                        DebugLog.shared.log("relay", "cache-hit", ["url": source.url.absoluteString, "playlist": "false"])
+                        try await self.send(client, header: "HTTP/1.1 200 OK\r\nContent-Type: \(cached.type)\r\nContent-Length: \(cached.body.count)\r\nConnection: close\r\n\r\n")
+                        headersSent = true
+                        try await self.send(client, cached.body); return
+                    }
                     var request = try self.http.context.request(source.url)
                     if head && !source.playlist { request.httpMethod = "HEAD" }
                     if !source.playlist, let range = range { request.setValue(range, forHTTPHeaderField: "Range") }
@@ -167,6 +189,9 @@ final class HLSPlaylistRelay {
                             let text = String(decoding: body, as: UTF8.self)
                             if text.contains("#EXTINF:") { self.onPlaylist?(!text.contains("#EXT-X-ENDLIST")) }
                             let rewritten = Data(try self.rewrite(text, base: response.url ?? source.url).utf8)
+                            // A VOD playlist never changes within a cast; caching it
+                            // removes the largest single refetch on every seek restart.
+                            if text.contains("#EXT-X-ENDLIST") { playlistCache[source.url] = rewritten }
                             try await self.send(client, header: "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: \(rewritten.count)\r\nConnection: close\r\n\r\n")
                             headersSent = true
                             if !head { try await self.send(client, rewritten) }
@@ -175,6 +200,9 @@ final class HLSPlaylistRelay {
                         }
                         var served = body
                         if served.starts(with: Data([70, 76, 86, 1])) { FLVHeader.patch(&served) }
+                        if range == nil, response.statusCode == 200 {
+                            storeSegment(source.url, served, response.value(forHTTPHeaderField: "Content-Type") ?? "video/mp2t")
+                        }
                         var header = "HTTP/1.1 \(response.statusCode) OK\r\nConnection: close\r\n"
                         for key in ["Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"] {
                             if let value = response.value(forHTTPHeaderField: key) { header += "\(key): \(value)\r\n" }
@@ -251,6 +279,22 @@ final class HLSPlaylistRelay {
                 }
             }
         }
+    }
+    private func storeSegment(_ url: URL, _ body: Data, _ type: String) {
+        guard body.count <= 16 * 1024 * 1024 else { return }
+        if let old = segmentCache[url] {
+            segmentCacheBytes -= old.body.count
+            segmentCacheOrder.removeAll { $0 == url }
+        }
+        segmentCache[url] = (body, type); segmentCacheBytes += body.count; segmentCacheOrder.append(url)
+        while segmentCacheBytes > Self.segmentCacheLimit, let first = segmentCacheOrder.first {
+            segmentCacheOrder.removeFirst()
+            if let evicted = segmentCache.removeValue(forKey: first) { segmentCacheBytes -= evicted.body.count }
+        }
+    }
+    private func touchSegment(_ url: URL) {
+        segmentCacheOrder.removeAll { $0 == url }
+        segmentCacheOrder.append(url)
     }
     // Consume AsyncBytes on the generic executor. Doing one await per byte
     // inside the main-actor connection task schedules an actor hop for every

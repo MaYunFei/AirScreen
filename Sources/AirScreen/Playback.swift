@@ -628,9 +628,26 @@ final class Playback: NSObject, NSWindowDelegate, VLCMediaPlayerDelegate {
         saveButton?.isHidden = true
     }
     @objc private func togglePause() { setRateHLS(!intendedPlaying) }
-    @objc private func changeSpeed(_ sender: NSPopUpButton) {
-        selectedRate = Self.rates[sender.indexOfSelectedItem]
+    @objc private func changeSpeed(_ sender: NSPopUpButton) { applyRateIndex(sender.indexOfSelectedItem) }
+    private func applyRateIndex(_ index: Int) {
+        selectedRate = Self.rates[index]
+        speedControl?.selectItem(at: index)
         if intendedPlaying { hls?.rate = selectedRate; rampVLCRate(to: selectedRate) }; reportState()
+    }
+    // Keyboard speed control: step is nil to reset to 1x, otherwise move one
+    // gear in the popup list. The choice persists in selectedRate until the
+    // next media resets it, so one press keeps the new speed throughout.
+    private func cycleRate(byKeyboard step: Int?) {
+        guard !isLive, hls != nil || vlcPlayer != nil else { return }
+        let current = Self.rates.firstIndex(of: selectedRate) ?? 1
+        let next = step.map { min(max(current + $0, 0), Self.rates.count - 1) } ?? Self.rates.firstIndex(of: 1)!
+        applyRateIndex(next)
+        (window?.contentView as? PlayerSurface)?.showFeedback(L("播放速度") + " " + String(format: "%g×", selectedRate))
+    }
+    private func skipByKeyboard(_ delta: Double) {
+        guard !isLive, hls != nil || vlcPlayer != nil else { return }
+        skip(delta)
+        (window?.contentView as? PlayerSurface)?.showFeedback(delta < 0 ? L("后退 10 秒") : L("前进 10 秒"))
     }
     @objc private func rewindTen() { skip(-10) }
     @objc private func forwardTen() { skip(10) }
@@ -767,6 +784,8 @@ final class Playback: NSObject, NSWindowDelegate, VLCMediaPlayerDelegate {
         surface.middle = middle
         surface.largeButtons = [previous, back, central, forward, next]
         surface.togglePlayback = { [weak self] in if self?.hls != nil || self?.vlcPlayer != nil { self?.togglePause() } }
+        surface.skipPlayback = { [weak self] delta in self?.skipByKeyboard(delta) }
+        surface.changeRate = { [weak self] step in self?.cycleRate(byKeyboard: step) }
         window.contentView = surface
         window.contentMinSize = CGSize(width: 540, height: 300)
         window.center()
@@ -878,6 +897,9 @@ final class PlayerSurface: NSView {
     weak var middle: PlayerOverlay?
     var largeButtons: [NSButton] = []
     var togglePlayback: (() -> Void)?
+    var skipPlayback: ((Double) -> Void)?
+    // Argument is the gear step, or nil to reset playback rate to 1x.
+    var changeRate: ((Int?) -> Void)?
     private var idleTimer: Timer?
     private var monitor: Any?
     private var tracking: NSTrackingArea?
@@ -917,12 +939,19 @@ final class PlayerSurface: NSView {
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .mouseMoved, .leftMouseDragged, .leftMouseDown, .scrollWheel]) { [weak self] event in
             guard let self = self, event.window === self.window else { return event }
             self.recordActivity()
-            if event.type == .keyDown, event.keyCode == 49, !event.isARepeat,
-               event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
-               self.window?.attachedSheet == nil, !(self.window?.firstResponder is NSTextView) {
-                self.togglePlayback?(); return nil
+            guard event.type == .keyDown, !event.isARepeat,
+                  event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+                  self.window?.attachedSheet == nil, !(self.window?.firstResponder is NSTextView) else { return event }
+            switch event.keyCode {
+            case 49: self.togglePlayback?()       // Space: play/pause
+            case 123: self.skipPlayback?(-10)     // Left arrow: back 10 seconds
+            case 124: self.skipPlayback?(10)      // Right arrow: forward 10 seconds
+            case 30: self.changeRate?(1)          // ]: one gear faster, kept until changed again
+            case 33: self.changeRate?(-1)         // [: one gear slower
+            case 24: self.changeRate?(nil)        // =: reset to 1x
+            default: return event
             }
-            return event
+            return nil
         }
         recordActivity()
     }

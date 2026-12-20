@@ -12,7 +12,7 @@ macOS already offers an AirPlay receiver. AirScreen focuses on a different workf
 
 - AirPlay screen mirroring with audio, and AirPlay direct video playback.
 - DLNA/UPnP discovery, video playback, playback control, volume, mute and state notifications.
-- Resizable player, always-on-top, full screen, Space to play/pause, and controls that hide after five seconds of inactivity.
+- Resizable player, always-on-top, full screen, Space to play/pause, ←/→ to seek ±10 seconds, [/] to step the playback speed gear (kept until changed again) and = to reset it to 1×, and controls that hide after five seconds of inactivity.
 - Current/total time, live seek-time preview, ±10-second controls and playback speed for supported on-demand media.
 - Copy the current video URL with visible confirmation.
 - Menu-bar operation; the Dock icon appears while a window is open.

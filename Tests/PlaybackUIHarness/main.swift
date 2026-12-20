@@ -105,6 +105,29 @@ Task { @MainActor in
         application.postEvent(space, atStart: false)
         try await until { playing }
         print("PASS Dock presence, pin, scalable controls, auto-hide, space shortcut and filename")
+        var lastPosition = 0.0
+        player.onPlaybackState = { _, position, isPlaying in playing = isPlaying; lastPosition = position }
+        var keyboardRate: Float = 0
+        player.onState = { keyboardRate = $0.rate }
+        let keyboardWindowNumber = player.window!.windowNumber
+        func keyEvent(_ code: UInt16) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: keyboardWindowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+        }
+        let beforeSeek = lastPosition
+        application.postEvent(keyEvent(124), atStart: false)
+        try await until { lastPosition > beforeSeek + 5 }
+        let afterForward = lastPosition
+        application.postEvent(keyEvent(123), atStart: false)
+        try await until { lastPosition < afterForward - 5 }
+        application.postEvent(keyEvent(30), atStart: false)
+        try await until { keyboardRate == 1.25 }
+        application.postEvent(keyEvent(30), atStart: false)
+        try await until { keyboardRate == 1.5 }
+        application.postEvent(keyEvent(33), atStart: false)
+        try await until { keyboardRate == 1.25 }
+        application.postEvent(keyEvent(24), atStart: false)
+        try await until { keyboardRate == 1 }
+        print("PASS arrow seek and bracket/equal speed shortcuts")
         pause.performClick(nil)
         try await until { !playing }
         pause.performClick(nil)
@@ -164,7 +187,7 @@ Task { @MainActor in
         print("PASS rapid source replacement and shutdown with pending media requests")
         let manager = DownloadManager.shared
         let savedJob = manager.jobs.first { $0.succeeded && $0.destination == destination }!
-        func jobButton(_ job: DownloadJob, _ identifier: String) -> NSButton {
+        @MainActor func jobButton(_ job: DownloadJob, _ identifier: String) -> NSButton {
             let row = views(managerWindow!.contentView!).first { $0.identifier?.rawValue == "download." + job.id.uuidString }!
             return views(row).compactMap { $0 as? NSButton }.first { $0.identifier?.rawValue == identifier }!
         }
